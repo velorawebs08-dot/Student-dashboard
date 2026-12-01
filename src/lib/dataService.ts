@@ -1,5 +1,5 @@
 import { siteData } from '../siteData';
-import { assertSupabaseConfigured, supabase } from './supabaseClient';
+import { assertSupabaseConfigured, supabase } from './supabase';
 
 export interface ParentRecord {
   id: string;

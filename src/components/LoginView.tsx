@@ -1,7 +1,7 @@
 import { ArrowLeft, ArrowRight, KeyRound, Mail, RefreshCw, ShieldCheck, User } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent } from 'react';
-import { isSupabaseConfigured, supabase, supabaseConfigError } from '../lib/supabaseClient';
+import { isSupabaseConfigured, supabase, supabaseConfigError } from '../lib/supabase';
 import { siteData } from '../siteData';
 import { BrandLogo } from './BrandLogo';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -9,6 +9,41 @@ import { useToast } from './Toast';
 
 interface LoginViewProps {
   onSuccess: (role: 'admin' | 'parent', displayName: string) => void;
+}
+
+function normalizeName(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function formatSupabaseError(err: { message?: string; code?: string }): string {
+  const msg = err.message || 'Database query failed.';
+  return err.code ? `${msg} (Code: ${err.code})` : msg;
+}
+
+function formatOtpSendError(err: { message?: string; status?: number; code?: string }): string {
+  const rawMsg = err.message || 'Unable to send verification code.';
+  const lower = rawMsg.toLowerCase();
+  const codeSuffix = err.code ? ` [${err.code}]` : err.status ? ` [${err.status}]` : '';
+
+  if (
+    err.status === 429 ||
+    lower.includes('rate limit') ||
+    lower.includes('security purposes') ||
+    lower.includes('too many requests')
+  ) {
+    return `Email rate limit reached. Please wait before requesting another code. (${rawMsg}${codeSuffix})`;
+  }
+  if (
+    lower.includes('smtp') ||
+    lower.includes('sending magic link') ||
+    lower.includes('error sending')
+  ) {
+    return `Email delivery (SMTP) failed: ${rawMsg}${codeSuffix}`;
+  }
+  if (lower.includes('signups not allowed') || lower.includes('signup')) {
+    return `OTP sign-in blocked by Auth settings: ${rawMsg}${codeSuffix}`;
+  }
+  return `Unable to send verification code: ${rawMsg}${codeSuffix}`;
 }
 
 export function LoginView({ onSuccess }: LoginViewProps) {
@@ -42,39 +77,218 @@ export function LoginView({ onSuccess }: LoginViewProps) {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
-    const normalizedName = name.trim();
+    const cleanedName = name.trim().replace(/\s+/g, ' ');
+    const normalizedInputName = normalizeName(name);
 
-    if (!normalizedEmail || !normalizedName) {
-      setError('Not registered. Please contact Patil Classes.');
+    if (!normalizedEmail || !normalizedInputName) {
+      setError('Please enter both your registered email and name.');
       return;
     }
 
     setLoading(true);
     try {
-      const { data: isRegistered, error: rpcError } = await supabase.rpc('check_registered', {
-        p_email: normalizedEmail,
-        p_name: normalizedName,
+      // 1. Check parents table joined with students (handle any leading/trailing whitespace in DB email)
+      const { data: parentRows, error: parentError } = await supabase
+        .from('parents')
+        .select('id, name, email, student_id, students ( id, name )')
+        .ilike('email', `%${normalizedEmail}%`)
+        .limit(20);
+
+      console.log('[Login] parents query result:', {
+        email: normalizedEmail,
+        data: parentRows,
+        error: parentError,
       });
 
-      if (rpcError) {
-        const msg = 'Unable to verify your details right now. Please try again.';
+      if (parentError) {
+        const msg = formatSupabaseError(parentError);
         setError(msg);
         showToast(msg, 'error');
         return;
       }
 
-      if (!isRegistered) {
-        setError('Not registered. Please contact Patil Classes.');
+      const matchingParents = (parentRows || []).filter(
+        (row) => String(row.email || '').trim().toLowerCase() === normalizedEmail,
+      );
+
+      let verified = false;
+      let emailFoundWithDifferentName = false;
+      let adminRowCount = 0;
+
+      for (const parentRow of matchingParents) {
+        const linkedStudent = Array.isArray(parentRow.students)
+          ? parentRow.students[0]
+          : parentRow.students;
+        const dbParentName = normalizeName(String(parentRow.name || ''));
+        let dbStudentName = normalizeName(
+          String((linkedStudent as { name?: string } | null)?.name || ''),
+        );
+
+        // If nested students join was empty/blocked, try fetching student directly by id
+        if (!dbStudentName && parentRow.student_id) {
+          const { data: studentById, error: studentByIdError } = await supabase
+            .from('students')
+            .select('id, name')
+            .eq('id', parentRow.student_id)
+            .maybeSingle();
+
+          console.log('[Login] student by id fallback:', {
+            studentId: parentRow.student_id,
+            data: studentById,
+            error: studentByIdError,
+          });
+
+          if (studentById?.name) {
+            dbStudentName = normalizeName(String(studentById.name));
+          }
+        }
+
+        if (
+          dbParentName === normalizedInputName ||
+          (dbStudentName && dbStudentName === normalizedInputName)
+        ) {
+          verified = true;
+          break;
+        } else {
+          emailFoundWithDifferentName = true;
+        }
+      }
+
+      // 2. Check admins table if not yet verified
+      if (!verified) {
+        const { data: adminRows, error: adminError } = await supabase
+          .from('admins')
+          .select('id, name, email')
+          .ilike('email', `%${normalizedEmail}%`)
+          .limit(20);
+
+        console.log('[Login] admins query result:', {
+          email: normalizedEmail,
+          data: adminRows,
+          error: adminError,
+        });
+
+        if (adminError) {
+          const msg = formatSupabaseError(adminError);
+          setError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+
+        adminRowCount = adminRows?.length ?? 0;
+
+        const matchingAdmins = (adminRows || []).filter(
+          (row) => String(row.email || '').trim().toLowerCase() === normalizedEmail,
+        );
+
+        for (const adminRow of matchingAdmins) {
+          if (normalizeName(String(adminRow.name || '')) === normalizedInputName) {
+            verified = true;
+            break;
+          } else {
+            emailFoundWithDifferentName = true;
+          }
+        }
+      }
+
+      // 3. Also check students table directly in case email is stored on students in this project
+      if (!verified) {
+        const { data: studentRows, error: studentQueryError } = await supabase
+          .from('students')
+          .select('*')
+          .ilike('name', `%${cleanedName}%`)
+          .limit(20);
+
+        console.log('[Login] students direct query result:', {
+          name: cleanedName,
+          data: studentRows,
+          error: studentQueryError,
+        });
+
+        if (studentQueryError) {
+          const msg = formatSupabaseError(studentQueryError);
+          setError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+
+        for (const row of (studentRows || []) as Array<Record<string, unknown>>) {
+          const rowName = normalizeName(String(row.name || ''));
+          const rowEmail =
+            typeof row.email === 'string' ? row.email.trim().toLowerCase() : '';
+          if (rowEmail && rowEmail === normalizedEmail && rowName === normalizedInputName) {
+            verified = true;
+            break;
+          }
+        }
+      }
+
+      // 4. Fallback to SECURITY DEFINER RPC check_registered if direct table queries returned no row (e.g. RLS hidden)
+      let rpcMissing = false;
+      if (!verified) {
+        const { data: rpcMatch, error: rpcError } = await supabase.rpc('check_registered', {
+          p_email: normalizedEmail,
+          p_name: cleanedName,
+        });
+
+        console.log('[Login] check_registered RPC fallback:', {
+          email: normalizedEmail,
+          p_name: cleanedName,
+          data: rpcMatch,
+          error: rpcError,
+        });
+
+        if (rpcError) {
+          if (rpcError.code === 'PGRST202' || rpcError.code === '42883') {
+            rpcMissing = true;
+          } else {
+            const msg = formatSupabaseError(rpcError);
+            setError(msg);
+            showToast(msg, 'error');
+            return;
+          }
+        } else if (rpcMatch === true) {
+          verified = true;
+        } else if (name.trim() !== cleanedName) {
+          const { data: rawRpcMatch } = await supabase.rpc('check_registered', {
+            p_email: normalizedEmail,
+            p_name: name.trim(),
+          });
+          if (rawRpcMatch === true) {
+            verified = true;
+          }
+        }
+      }
+
+      if (!verified) {
+        if (emailFoundWithDifferentName) {
+          setError('Email is registered, but the name does not match the student, parent, or admin record.');
+        } else if (rpcMissing && (parentRows?.length ?? 0) === 0 && adminRowCount === 0) {
+          setError(
+            'Could not read registration records (anon SELECT may be blocked by Supabase RLS and check_registered RPC was not found).',
+          );
+        } else {
+          setError(
+            'Not registered. Please check your email and name (or verify Supabase RLS / check_registered allows matching student and parent names).',
+          );
+        }
         return;
       }
 
-      const { error: otpError } = await supabase.auth.signInWithOtp({
+      // 5. Send Supabase Email OTP only after row is verified
+      const { data: otpData, error: otpError } = await supabase.auth.signInWithOtp({
         email: normalizedEmail,
         options: { shouldCreateUser: true },
       });
 
+      console.log('[Login] signInWithOtp result:', {
+        email: normalizedEmail,
+        data: otpData,
+        error: otpError,
+      });
+
       if (otpError) {
-        const msg = 'Unable to send verification code. Please try again.';
+        const msg = formatOtpSendError(otpError);
         setError(msg);
         showToast(msg, 'error');
         return;
@@ -86,8 +300,12 @@ export function LoginView({ onSuccess }: LoginViewProps) {
         showToast('A new verification code has been sent to your email.', 'success');
         window.setTimeout(() => otpInputRefs.current[0]?.focus(), 0);
       }
-    } catch {
-      const msg = 'Network error. Please check your connection and try again.';
+    } catch (err) {
+      console.error('[Login] Unexpected error:', err);
+      const msg =
+        err instanceof Error
+          ? `Network error: ${err.message}`
+          : 'Network error. Please check your connection and try again.';
       setError(msg);
       showToast(msg, 'error');
     } finally {
@@ -109,6 +327,11 @@ export function LoginView({ onSuccess }: LoginViewProps) {
         type: 'email',
       });
 
+      console.log('[Login] verifyOtp result:', {
+        email: normalizedEmail,
+        error: verifyError,
+      });
+
       if (verifyError) {
         setOtpDigits(['', '', '', '', '', '']);
         setError('Wrong or expired code. Please use the latest code, or tap Resend.');
@@ -117,7 +340,19 @@ export function LoginView({ onSuccess }: LoginViewProps) {
       }
 
       const { data: role, error: linkError } = await supabase.rpc('link_my_account');
-      if (linkError || (role !== 'admin' && role !== 'parent')) {
+      console.log('[Login] link_my_account result:', { role, error: linkError });
+
+      if (linkError) {
+        await supabase.auth.signOut();
+        setStep('credentials');
+        setOtpDigits(['', '', '', '', '', '']);
+        const msg = formatSupabaseError(linkError);
+        setError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+
+      if (role !== 'admin' && role !== 'parent') {
         await supabase.auth.signOut();
         setStep('credentials');
         setOtpDigits(['', '', '', '', '', '']);
@@ -136,9 +371,13 @@ export function LoginView({ onSuccess }: LoginViewProps) {
           });
       }
 
-      onSuccess(role, name.trim());
-    } catch {
-      const msg = 'Verification failed. Please try again.';
+      onSuccess(role, name.trim().replace(/\s+/g, ' '));
+    } catch (err) {
+      console.error('[Login] Verification failed:', err);
+      const msg =
+        err instanceof Error
+          ? `Verification failed: ${err.message}`
+          : 'Verification failed. Please try again.';
       setError(msg);
       showToast(msg, 'error');
     } finally {

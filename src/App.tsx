@@ -6,7 +6,7 @@ import { ParentDashboard } from './components/ParentDashboard';
 import { SplashScreen } from './components/SplashScreen';
 import { ToastProvider, useToast } from './components/Toast';
 import { useOnlineStatus } from './hooks/usePWAInstall';
-import { isSupabaseConfigured, supabase } from './lib/supabaseClient';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 
 type RouteState = 'loading' | 'login' | 'parent' | 'admin';
 

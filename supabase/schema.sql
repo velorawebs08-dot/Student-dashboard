@@ -97,3 +97,47 @@ create policy "Parents read own student tests" on tests for select using (
     where m.test_id = tests.id and p.auth_user_id = auth.uid()
   )
 );
+
+-- Pre-login check RPC: matches parent email + either parent name OR linked student name, or admin email + name
+create or replace function public.check_registered(p_email text, p_name text)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_email text := lower(trim(coalesce(p_email, '')));
+  v_name  text := lower(regexp_replace(trim(coalesce(p_name, '')), '\s+', ' ', 'g'));
+begin
+  if v_email = '' or v_name = '' then
+    return false;
+  end if;
+
+  if exists (
+    select 1
+    from public.parents p
+    left join public.students s on s.id = p.student_id
+    where lower(trim(p.email)) = v_email
+      and (
+        lower(regexp_replace(trim(p.name), '\s+', ' ', 'g')) = v_name
+        or lower(regexp_replace(trim(coalesce(s.name, '')), '\s+', ' ', 'g')) = v_name
+      )
+  ) then
+    return true;
+  end if;
+
+  if exists (
+    select 1
+    from public.admins a
+    where lower(trim(a.email)) = v_email
+      and lower(regexp_replace(trim(a.name), '\s+', ' ', 'g')) = v_name
+  ) then
+    return true;
+  end if;
+
+  return false;
+end;
+$$;
+
+grant execute on function public.check_registered(text, text) to anon, authenticated;
+

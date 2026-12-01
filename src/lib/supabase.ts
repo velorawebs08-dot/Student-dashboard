@@ -40,6 +40,12 @@ export const supabaseConfigError = !rawUrl || !rawAnonKey
         ? 'VITE_SUPABASE_ANON_KEY is invalid. Please set your Supabase anon public key in Secrets.'
         : null;
 
+// Log only the Supabase URL (never the anon key) on app load for project verification
+console.log('[Supabase] URL:', urlIsValid ? normalizedUrl : rawUrl || '(not configured)');
+if (supabaseConfigError) {
+  console.warn('[Supabase] Config warning:', supabaseConfigError);
+}
+
 export const supabase: SupabaseClient = createClient(
   isSupabaseConfigured ? normalizedUrl : 'https://placeholder.supabase.co',
   isSupabaseConfigured ? rawAnonKey : 'placeholder-anon-key-placeholder-anon-key',
